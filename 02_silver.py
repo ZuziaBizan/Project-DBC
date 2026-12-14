@@ -1,4 +1,3 @@
-
 from pyspark.sql.types import *
 from pyspark.sql.functions import *
 from pyspark.sql.window import Window
@@ -16,13 +15,15 @@ dim_tld = tlds.select(lower(trim(col('value'))).alias('tld'))\
             .dropDuplicates(['tld'])\
             .withColumn('is_known_tld',lit(True))
 
-# dim_brand
-dim_brand = brands.select(lower(trim(col('brand_key'))).alias('brand_key'),
-                          trim(col('brand_name')).alias('brand_name'),
-                          trim(col('category')).alias('category'))\
+# dim_brand (brand_key = lowercase brand name used for matching, brand_name = nice label)
+dim_brand = brands.select(col('id').alias('brand_id'),
+                          lower(trim(col('brand'))).alias('brand_key'),
+                          initcap(trim(col('brand'))).alias('brand_name'),
+                          lower(trim(col('official_domain'))).alias('official_domain'),
+                          lower(trim(col('category'))).alias('category'))\
             .dropDuplicates(['brand_key'])
 
-# dim_tranco
+# dim_tranco (1M rows)
 dim_tranco = tranco.select(col('rank').alias('tranco_rank'),
                            lower(trim(col('domain'))).alias('base_domain'))\
             .dropDuplicates(['base_domain'])

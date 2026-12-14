@@ -49,9 +49,9 @@ df_tlds.write.format('delta')\
         .mode('overwrite')\
         .saveAsTable('workspace.prd_brz.tlds')
 
-# 5. Brands (own CSV, uploaded to raw_data/brands/brands.csv)
+# 5. Brands (own CSV, uploaded to raw_data/brands/brands.csv; columns as in the source file)
 df_brands = spark.read.format('csv')\
-            .schema('brand_key STRING, brand_name STRING, category STRING')\
+            .schema('id INT, brand STRING, official_domain STRING, category STRING')\
             .option('header',True)\
             .load(f'{RAW}/brands/brands.csv')
 
