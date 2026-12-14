@@ -1,6 +1,3 @@
-# Databricks notebook source
-# BRONZE: download raw files and load them 1:1 into prd_brz (no transformations)
-
 import os
 import requests
 from datetime import date
