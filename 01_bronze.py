@@ -29,6 +29,7 @@ df_cert.printSchema()
 
 df_cert.write.format('delta')\
         .mode('overwrite')\
+        .option('overwriteSchema',True)\
         .saveAsTable('workspace.prd_brz.cert')
 
 # 3. Tranco (CSV without header)
@@ -39,6 +40,7 @@ df_tranco = spark.read.format('csv')\
 
 df_tranco.write.format('delta')\
         .mode('overwrite')\
+        .option('overwriteSchema',True)\
         .saveAsTable('workspace.prd_brz.tranco')
 
 # 4. IANA TLDs (one line = one row)
@@ -47,14 +49,20 @@ df_tlds = spark.read.format('text')\
 
 df_tlds.write.format('delta')\
         .mode('overwrite')\
+        .option('overwriteSchema',True)\
         .saveAsTable('workspace.prd_brz.tlds')
 
 # 5. Brands (own CSV, uploaded to raw_data/brands/brands.csv; columns as in the source file)
 df_brands = spark.read.format('csv')\
             .schema('id INT, brand STRING, official_domain STRING, category STRING')\
             .option('header',True)\
-            .load(f'{RAW}/brands.csv')
+            .load(f'{RAW}/brands/brands.csv')
 
 df_brands.write.format('delta')\
         .mode('overwrite')\
+        .option('overwriteSchema',True)\
         .saveAsTable('workspace.prd_brz.brands')
+
+# 6. Quick check
+for t in ['cert','tranco','tlds','brands']:
+    print(t, spark.table(f'workspace.prd_brz.{t}').count())
