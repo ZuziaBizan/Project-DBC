@@ -53,7 +53,7 @@ df_tlds.write.format('delta')\
 df_brands = spark.read.format('csv')\
             .schema('id INT, brand STRING, official_domain STRING, category STRING')\
             .option('header',True)\
-            .load(f'{RAW}/brands/brands.csv')
+            .load(f'{RAW}/brands.csv')
 
 df_brands.write.format('delta')\
         .mode('overwrite')\
