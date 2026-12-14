@@ -1,71 +1,115 @@
+
+from pyspark.sql.types import *
 from pyspark.sql.functions import *
+from pyspark.sql.window import Window
 
-# ==========================================
-# 1. TLDs Silver (IANA list)
-# ==========================================
+cert = spark.table('workspace.prd_brz.cert')
+tranco = spark.table('workspace.prd_brz.tranco')
+tlds = spark.table('workspace.prd_brz.tlds')
+brands = spark.table('workspace.prd_brz.brands')
 
-# Read raw TLDs table from Bronze
-df_tlds = spark.table('workspace.default.tlds_bronze')
+# STEP 1: dimensions (master data)
 
-# Remove null, empty, and comment lines starting with '#'
-df_tlds = df_tlds.filter(
-    (col('value').isNotNull()) &
-    (trim(col('value')) != '') &
-    (~trim(col('value')).startswith('#'))
-)
+# dim_tld (is_known_tld flag is added here, so after the join it tells if the TLD exists in the IANA list)
+dim_tld = tlds.select(lower(trim(col('value'))).alias('tld'))\
+            .filter(~col('tld').startswith('#') & (col('tld') != ''))\
+            .dropDuplicates(['tld'])\
+            .withColumn('is_known_tld',lit(True))
 
-# Normalize TLD to lowercase without extra spaces and drop duplicates
-df_tlds = df_tlds.withColumn('tld', lower(trim(col('value'))))\
-                 .select('tld', '_ingested_at', '_source_file')\
-                 .dropDuplicates(['tld'])
+# dim_brand
+dim_brand = brands.select(lower(trim(col('brand_key'))).alias('brand_key'),
+                          trim(col('brand_name')).alias('brand_name'),
+                          trim(col('category')).alias('category'))\
+            .dropDuplicates(['brand_key'])
 
-# Save cleaned TLDs table to Silver
-df_tlds.write.format('delta')\
-       .mode('overwrite')\
-       .saveAsTable('workspace.default.tlds_silver')
+# dim_tranco
+dim_tranco = tranco.select(col('rank').alias('tranco_rank'),
+                           lower(trim(col('domain'))).alias('base_domain'))\
+            .dropDuplicates(['base_domain'])
 
+# dim_date: sequence() makes an array of all dates, explode() turns it into rows
+dim_date = spark.range(1)\
+            .select(explode(sequence(to_date(lit('2026-01-01')),
+                                     to_date(lit('2026-12-31')),
+                                     expr('interval 1 day'))).alias('date'))\
+            .withColumn('year',year('date'))\
+            .withColumn('month',month('date'))\
+            .withColumn('day_of_week',date_format('date','E'))\
+            .withColumn('is_weekend',dayofweek('date').isin(1,7))
 
-# ==========================================
-# 2. Tranco Silver (Domain popularity)
-# ==========================================
+# STEP 2: fact table: 1 row = 1 domain entry on the CERT warning list
+platforms = ['pages.dev','vercel.app','workers.dev','netlify.app',
+             'lovable.app','googleapis.com','eu.cc','amazonaws.com']
 
-# Read raw Tranco table from Bronze
-df_tranco = spark.table('workspace.default.tranco_bronze')
+fact = cert.select(col('RegisterPositionId').cast('long').alias('register_position_id'),
+                   lower(trim(col('DomainAddress'))).alias('domain'),
+                   to_date(col('InsertDate')).alias('insert_date'),
+                   to_date(col('DeleteDate')).alias('delete_date'))\
+            .filter(col('domain').isNotNull() & col('domain').contains('.'))\
+            .dropDuplicates(['register_position_id'])
 
-# Clean domain name (lowercase and trim) and remove empty rows
-# Note: if your column is named '_c1' instead of 'domain', change 'domain' below
-df_tranco = df_tranco.withColumn('domain_clean', lower(trim(col('domain'))))\
-                     .filter((col('domain_clean').isNotNull()) & (col('domain_clean') != ''))\
-                     .dropDuplicates(['domain_clean'])
+fact = fact.withColumn('domain_clean',regexp_replace(col('domain'),r'^www\.',''))\
+            .withColumn('tld',regexp_extract(col('domain_clean'),r'([^.]+)$',1))\
+            .withColumn('base_domain',regexp_extract(col('domain_clean'),r'([^.]+\.[^.]+)$',1))\
+            .withColumn('is_hosting_platform',col('base_domain').isin(platforms))\
+            .withColumn('is_deleted',col('delete_date').isNotNull())\
+            .drop('domain_clean')
 
-# Save cleaned Tranco table to Silver
-df_tranco.write.format('delta')\
-         .mode('overwrite')\
-         .saveAsTable('workspace.default.tranco_silver')
+fact.printSchema()
+fact.limit(10).display()
 
+# STEP 3: brand matching (a join of the fact table with dim_brand)
+# Short brand keys (max 3 chars, e.g. olx) must match a whole part of the domain,
+# longer keys can be matched as a substring
+brand_short = dim_brand.filter(length(col('brand_key')) <= 3)
+brand_long = dim_brand.filter(length(col('brand_key')) > 3)
 
-# ==========================================
-# 3. CERT Active Silver (Domains from JSON)
-# ==========================================
+# Split domain (without www and TLD) into parts: allegro-pl.xyz -> [allegro, pl]
+fact_tokens = fact.withColumn('domain_tokens',split(regexp_replace(col('domain'),r'^www\.|\.[^.]+$',''),r'[.\-_]'))
+fact_exploded = fact_tokens.withColumn('token',explode(col('domain_tokens')))
 
-# Read raw CERT domains table from Bronze
-df_cert = spark.table('workspace.default.cert_active_bronze')
+match_short = fact_exploded.join(broadcast(brand_short),
+                                 fact_exploded['token'] == brand_short['brand_key'],
+                                 'inner')
 
-# Clean domain address (lowercase, trim, remove leading 'www.') and filter empty values
-df_cert = df_cert.withColumn(
-    'domain_clean',
-    regexp_replace(lower(trim(col('DomainAddress'))), '^www\\.', '')
-).filter((col('domain_clean').isNotNull()) & (col('domain_clean') != ''))
+match_long = fact.join(broadcast(brand_long),
+                       fact['domain'].contains(brand_long['brand_key']),
+                       'inner')
 
-# Cast date strings to timestamp and add an active flag
-df_cert = df_cert.withColumn('insert_ts', to_timestamp(col('InsertDate')))\
-                 .withColumn('delete_ts', to_timestamp(col('DeleteDate')))\
-                 .withColumn('is_active', when(col('delete_ts').isNull(), lit(True)).otherwise(lit(False)))
+brand_cols = ['register_position_id','brand_key','brand_name','category']
+brand_match = match_short.select(brand_cols).unionByName(match_long.select(brand_cols))
 
-# Remove duplicate rows by position ID
-df_cert = df_cert.dropDuplicates(['RegisterPositionId'])
+# A domain can match more than one brand key, so keep ONE brand per domain (the longest matching key).
+# Thanks to this the fact table keeps 1 row = 1 domain.
+w = Window.partitionBy('register_position_id').orderBy(length(col('brand_key')).desc(), col('brand_key'))
 
-# Save cleaned CERT table to Silver
-df_cert.write.format('delta')\
-       .mode('overwrite')\
-       .saveAsTable('workspace.default.cert_active_silver')
+fact_brand = brand_match.withColumn('rn',row_number().over(w))\
+            .filter(col('rn') == 1)\
+            .drop('rn','brand_key')
+
+# STEP 4: join the fact table with the dimensions (left joins keep every fact row)
+fact_enriched = fact.join(dim_tld, 'tld', 'left')\
+            .join(dim_tranco, 'base_domain', 'left')\
+            .join(dim_date, col('insert_date') == dim_date['date'], 'left')\
+            .join(fact_brand, 'register_position_id', 'left')\
+            .drop('date')\
+            .fillna(False, subset=['is_known_tld'])\
+            .withColumn('is_in_tranco',col('tranco_rank').isNotNull() & ~col('is_hosting_platform'))
+
+fact_enriched.printSchema()
+fact_enriched.limit(10).display()
+
+# STEP 5: save to prd_slv
+tables = {'fact_cert_domain': fact,
+          'fact_cert_domain_enriched': fact_enriched,
+          'dim_tld': dim_tld,
+          'dim_brand': dim_brand,
+          'dim_tranco': dim_tranco,
+          'dim_date': dim_date}
+
+for name, df in tables.items():
+    df.write.format('delta')\
+        .mode('overwrite')\
+        .option('overwriteSchema',True)\
+        .saveAsTable(f'workspace.prd_slv.{name}')
+    print(name, df.count())

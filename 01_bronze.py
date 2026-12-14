@@ -1,46 +1,63 @@
+# Databricks notebook source
+# BRONZE: download raw files and load them 1:1 into prd_brz (no transformations)
+
 import os
-from datetime import date
 import requests
+from datetime import date
 
-# 1. Fetch fresh data from CERT Polska API (save raw file)
+RAW = '/Volumes/workspace/default/raw_data'
 today = date.today().isoformat()
-cert_dir = "/Volumes/workspace/default/raw_data/cert"
-cert_file_path = f"{cert_dir}/domains_{today}.json"
 
+# 1. Download raw CERT file from the API (no transformations)
+cert_dir = f'{RAW}/cert'
+cert_file_path = f'{cert_dir}/domains_{today}.json'
 os.makedirs(cert_dir, exist_ok=True)
 
-response = requests.get(
-    "https://hole.cert.pl/domains/v2/domains.json",
-    timeout=120,
-    headers={"User-Agent": "Mozilla/5.0"}
-)
+response = requests.get('https://hole.cert.pl/domains/v2/domains.json',
+                        timeout=120,
+                        headers={'User-Agent': 'Mozilla/5.0'})
 response.raise_for_status()
 
-with open(cert_file_path, "wb") as f:
+with open(cert_file_path, 'wb') as f:
     f.write(response.content)
 
-print("Downloaded CERT file:", cert_file_path)
+print('Downloaded CERT file:', cert_file_path)
 
+# 2. CERT (JSON spread over many lines, hence multiLine)
+df_cert = spark.read.format('json')\
+            .option('multiLine',True)\
+            .load(cert_file_path)
 
-# 2. Import data from Tranco CSV
-df_tranco = spark.read.csv(
-    "/Volumes/workspace/default/raw_data/tranco/*.csv",
-    header=False,
-    schema="rank INT, domain STRING"
-)
+df_cert.printSchema()
 
-df_tranco.write.mode("overwrite").saveAsTable("workspace.default.tranco_bronze")
+df_cert.write.format('delta')\
+        .mode('overwrite')\
+        .saveAsTable('workspace.prd_brz.cert')
 
+# 3. Tranco (CSV without header)
+df_tranco = spark.read.format('csv')\
+            .schema('rank INT, domain STRING')\
+            .option('header',False)\
+            .load(f'{RAW}/tranco/*.csv')
 
-# 3. Import data from downloaded CERT domains.json
-df_cert = spark.read.option("multiLine", True).json(cert_file_path)
+df_tranco.write.format('delta')\
+        .mode('overwrite')\
+        .saveAsTable('workspace.prd_brz.tranco')
 
-df_cert.write.mode("overwrite").saveAsTable("workspace.default.cert_active_bronze")
+# 4. IANA TLDs (one line = one row)
+df_tlds = spark.read.format('text')\
+            .load(f'{RAW}/tlds-alpha-by-domain.txt')
 
+df_tlds.write.format('delta')\
+        .mode('overwrite')\
+        .saveAsTable('workspace.prd_brz.tlds')
 
-# 4. Import data from IANA TLDs TXT
-df_tlds = spark.read.text(
-    "/Volumes/workspace/default/raw_data/tlds-alpha-by-domain.txt"
-)
+# 5. Brands (own CSV, uploaded to raw_data/brands/brands.csv)
+df_brands = spark.read.format('csv')\
+            .schema('brand_key STRING, brand_name STRING, category STRING')\
+            .option('header',True)\
+            .load(f'{RAW}/brands/brands.csv')
 
-df_tlds.write.mode("overwrite").saveAsTable("workspace.default.tlds_bronze")
+df_brands.write.format('delta')\
+        .mode('overwrite')\
+        .saveAsTable('workspace.prd_brz.brands')
